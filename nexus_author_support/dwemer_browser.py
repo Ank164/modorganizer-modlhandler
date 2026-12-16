@@ -19,7 +19,7 @@ def allowed_url(value):
     except (ValueError, TypeError):
         return False
     return (url.scheme == "https" and url.netloc == "dwemermods.com"
-            and re.fullmatch(r"/mods(?:/\d+)?/?", url.path) is not None)
+            and re.fullmatch(r"/mods(?:/\d+(?:/tab/files)?)?/?", url.path) is not None)
 
 
 def emit(**message):

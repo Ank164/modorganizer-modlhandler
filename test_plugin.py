@@ -15,7 +15,9 @@ os.environ['QT_QPA_PLATFORM'] = 'windows'
 os.environ['QT_QPA_PLATFORM_PLUGIN_PATH'] = str(ROOT / 'platforms')
 handles = [os.add_dll_directory(str(ROOT / p)) for p in ('dlls', 'plugins/plugin_python/dlls', '.')]
 sys.path.insert(0, str(ROOT / 'plugins/plugin_python/libs'))
-sys.modules['mobase'] = types.SimpleNamespace(IPlugin=object, VersionInfo=lambda *args: args)
+sys.modules['mobase'] = types.SimpleNamespace(IPlugin=object, IPluginInstallerSimple=object,
+    InstallResult=types.SimpleNamespace(SUCCESS='success', CANCELED='canceled', NOT_ATTEMPTED='not-attempted'),
+    VersionInfo=lambda *args: args)
 from PyQt6.QtCore import QSettings
 from PyQt6.QtGui import QStandardItem, QStandardItemModel
 from PyQt6.QtWidgets import QApplication, QMenu, QTreeView, QAbstractItemView
@@ -76,10 +78,13 @@ class Tests(unittest.TestCase):
             self.assertNotEqual(one, two)
             process.write.assert_not_called()
             browser.receive({'event': 'ready'})
-            self.assertEqual(process.write.call_count, 2)
+            self.assertEqual(process.write.call_count, 1)
             sent = [__import__('json').loads(call.args[0]) for call in process.write.call_args_list]
-            self.assertEqual([item['url'] for item in sent], ['https://dwemermods.com/mods/1', 'https://dwemermods.com/mods/2'])
+            self.assertEqual([item['url'] for item in sent], ['https://dwemermods.com/mods/1'])
             browser.cancel(one)
+            sent = [__import__('json').loads(call.args[0]) for call in process.write.call_args_list]
+            self.assertEqual([item['url'] for item in sent if item['action'] == 'fetch'],
+                             ['https://dwemermods.com/mods/1', 'https://dwemermods.com/mods/2'])
             browser.receive({'id': one, 'html': 'Wrong row', 'error': ''})
             browser.receive({'id': two, 'html': 'Second row', 'error': ''})
             first.assert_not_called()
@@ -311,6 +316,36 @@ class Tests(unittest.TestCase):
         self.assertEqual(page.author, 'Créateur & Team')
         self.assertEqual(plugin.DwemerPage('<script>{"author":"Uploader"}</script>').author, '')
 
+    def test_dwemer_plain_text_creator_is_read_without_accepting_uploader(self):
+        html = ('<div class="mod-meta-row"><span class="mod-meta-uploader">'
+                '<span class="mod-category-link">Uploader</span></span>'
+                '<span class="mod-meta-creator"><strong>Created by:</strong>'
+                '<span class="mod-category-link">Dint999</span></span></div>'
+                '<span class="mod-category-link">Description author</span>')
+        self.assertEqual(plugin.DwemerPage(html).author, 'Dint999')
+        self.assertEqual(plugin.DwemerPage(html.replace('Dint999', '—')).author, '')
+
+    def test_automatic_lookup_reuses_existing_plugin_session_without_signin(self):
+        obj = plugin.NexusAuthorMetadata()
+        obj.browser = unittest.mock.Mock()
+        with patch.object(plugin, 'DwemerClient') as client:
+            result = obj.automatic_dwemer_client()
+        client.assert_called_once_with(browser=obj.browser)
+        self.assertIs(result, client.return_value)
+        obj.browser.sign_in.assert_not_called()
+
+    def test_automatic_lookup_uses_saved_profile_and_does_not_create_a_new_one(self):
+        for saved in (False, True):
+            with self.subTest(saved=saved), tempfile.TemporaryDirectory() as folder:
+                obj = plugin.NexusAuthorMetadata()
+                obj.browser_profile_path = lambda: Path(folder) if saved else Path(folder) / 'absent'
+                browser = unittest.mock.Mock()
+                with patch.object(obj, 'get_browser', return_value=browser) as get_browser, patch.object(plugin, 'DwemerClient') as client:
+                    obj.automatic_dwemer_client()
+                client.assert_called_once_with(browser=browser if saved else None)
+                self.assertEqual(get_browser.call_count, int(saved))
+                browser.sign_in.assert_not_called()
+
     def test_dwemer_saved_url_avoids_name_search(self):
         urls, result = self.dwemer_lookup({'mod': 'Renamed', 'url': 'https://www.dwemermods.com/mods/3354#files'}, '')
         self.assertEqual(urls, ['https://dwemermods.com/mods/3354?lang=en'])
@@ -319,11 +354,10 @@ class Tests(unittest.TestCase):
                     'https://dwemermods.com@evil.com/mods/1', 'https://dwemermods.com/mods', 'http://[']:
             self.assertEqual(plugin.dwemer_url(url), '')
 
-    def test_dwemer_exact_name_and_archive_match(self):
+    def test_dwemer_title_or_unverified_archive_cannot_auto_assign_author(self):
         for row in [{'mod': 'Example Armor'}, {'mod': 'My renamed mod', 'installationFile': r'C:\Downloads\Example Armor.7z'}]:
             urls, result = self.dwemer_lookup(row, self.search_card('Example Armor', 12))
-            self.assertEqual(result['author'], 'Real Creator')
-            self.assertIn('/mods/12?', urls[-1])
+            self.assertNotIn('author', result)
 
     def test_dwemer_ambiguous_partial_and_paginated_results_need_picker(self):
         for html in [self.search_card('Example Armor', 1) + self.search_card('Example Armor', 2),
@@ -337,7 +371,7 @@ class Tests(unittest.TestCase):
     def test_dwemer_search_uses_cleaned_archive_and_skips_other_games(self):
         urls, result = self.dwemer_lookup({'mod': 'Renamed', 'installationFile': 'Example_Armor-12345-1-0.7z'}, '')
         self.assertTrue(any('search=Example+Armor' in url for url in urls))
-        self.assertEqual(result, {'candidates': []})
+        self.assertIn('No unique exact', result['error'])
         urls, result = self.dwemer_lookup({'mod': 'Example Armor', 'game': 'Fallout4'}, '')
         self.assertEqual(urls, [])
         self.assertIn('supports Skyrim', result['error'])
@@ -582,6 +616,358 @@ class Tests(unittest.TestCase):
         obj.busy = False
         obj.received('SkyrimSE', 1, 'stale', {'author': 'Wrong'})
         obj.failed('SkyrimSE', 1, 0, 'stale', 429, 'limit')
+
+
+class DownloadMetadataTests(unittest.TestCase):
+    dwemer_detail = Tests.dwemer_detail
+    search_card = Tests.search_card
+
+    def test_reinstall_seeds_blank_archive_author_before_mo2_overwrites_installed_metadata(self):
+        with tempfile.TemporaryDirectory() as folder:
+            archive = Path(folder) / 'archive.7z'
+            sidecar = Path(str(archive) + '.meta')
+            sidecar.write_text('[General]\nauthor=\nurl=https://dwemermods.com/d/token/archive.7z\nversion=\n', encoding='utf-8')
+            mod_dir = Path(folder) / 'mod'
+            mod_dir.mkdir()
+            meta = mod_dir / 'meta.ini'
+            meta.write_text('[General]\nauthor=My Known Author\nversion=d2026.12.16.0\n', encoding='utf-8')
+            mod = types.SimpleNamespace(absolutePath=lambda: str(mod_dir), name=lambda: 'Mod', installationFile=lambda: str(archive))
+            obj = plugin.NexusAuthorMetadata()
+            obj.onInstallationStart(str(archive), True, mod)
+            # Model MO2's unconditional copy from archive .meta into installed meta.ini.
+            author_from_archive = QSettings(str(sidecar), QSettings.Format.IniFormat).value('author')
+            self.assertEqual(author_from_archive, 'My Known Author')
+            ini = QSettings(str(meta), QSettings.Format.IniFormat)
+            ini.setValue('author', author_from_archive)
+            ini.sync()
+            plugin.write_installed_metadata(meta, {'version': '1.0', '_dwemer': True})
+            self.assertEqual(plugin.metadata(meta)['author'], 'My Known Author')
+            self.assertEqual(QSettings(str(meta), QSettings.Format.IniFormat).value('version'), '1.0')
+
+    def test_reinstall_end_restores_erased_author_but_preserves_nonblank_new_author(self):
+        for new_author, expected in (('', 'Preserved Author'), ('New Valid Author', 'New Valid Author')):
+            with self.subTest(new_author=new_author), tempfile.TemporaryDirectory() as folder:
+                archive = Path(folder) / 'archive.7z'
+                meta = Path(folder) / 'meta.ini'
+                meta.write_text('[General]\nauthor=Preserved Author\nrepository=Dwemer\n', encoding='utf-8')
+                mod = types.SimpleNamespace(absolutePath=lambda: folder, name=lambda: 'Mod', installationFile=lambda: str(archive))
+                obj = plugin.NexusAuthorMetadata()
+                obj.organizer = types.SimpleNamespace(modList=lambda: types.SimpleNamespace(getMod=lambda name: mod),
+                    downloadsPath=lambda: folder, onNextRefresh=lambda done, immediate: done(), refresh=lambda: None)
+                obj.onInstallationStart(str(archive), True, mod)
+                installed = QSettings(str(meta), QSettings.Format.IniFormat)
+                installed.setValue('author', new_author)
+                installed.sync()
+                with patch.object(plugin.QTimer, 'singleShot', side_effect=lambda delay, done: done()):
+                    obj.onInstallationEnd(plugin.mobase.InstallResult.SUCCESS, mod)
+                self.assertEqual(plugin.metadata(meta)['author'], expected)
+
+    def test_manual_author_sync_updates_archive_for_next_reinstall(self):
+        from nexus_author_support.download_metadata import sync_archive_author
+        with tempfile.TemporaryDirectory() as folder:
+            archive = Path(folder) / 'archive.7z'
+            sidecar = Path(str(archive) + '.meta')
+            sidecar.write_text('[General]\nauthor=Old Author\nurl=https://dwemermods.com/d/token/archive.7z\nversion=2.0\n', encoding='utf-8')
+            self.assertFalse(sync_archive_author(archive, 'Chosen Author'))
+            self.assertTrue(sync_archive_author(archive, 'Chosen Author', overwrite=True))
+            ini = QSettings(str(sidecar), QSettings.Format.IniFormat)
+            self.assertEqual(ini.value('author'), 'Chosen Author')
+            self.assertEqual(ini.value('version'), '2.0')
+
+    def test_preservation_observer_never_claims_archive_or_restores_canceled_install(self):
+        obj = plugin.NexusAuthorMetadata()
+        self.assertFalse(obj.isArchiveSupported(object()))
+        self.assertFalse(obj.isManualInstaller())
+        self.assertEqual(obj.install(), plugin.mobase.InstallResult.NOT_ATTEMPTED)
+        obj.preserved_install_author = (Path('archive.7z'), 'Author')
+        with patch.object(plugin.QTimer, 'singleShot') as schedule:
+            obj.onInstallationEnd(plugin.mobase.InstallResult.CANCELED, None)
+        schedule.assert_not_called()
+        self.assertIsNone(obj.preserved_install_author)
+    def file_card(self, filename='Example Armor.7z', version='1.2', file_id='10'):
+        return (f'<article class="file-item file-card" data-file-id="{file_id}">'
+                f'<span class="file-name">{filename}</span><span class="file-version-chip">'
+                f'<i class="bi bi-tag"></i>{version}</span></article>')
+
+    def archive_lookup(self, files, search=None, details=None):
+        from nexus_author_support.download_metadata import ArchiveLookup
+        results = []
+        def get(url, done):
+            if '/mods?' in url:
+                done(search if search is not None else self.search_card('Example Armor', 12), '')
+            elif '/tab/files' in url:
+                done(files, '')
+            else:
+                done(details if details is not None else self.dwemer_detail(), '')
+        lookup = ArchiveLookup(types.SimpleNamespace(get=get), plugin.DwemerPage)
+        with patch.object(plugin.QTimer, 'singleShot', side_effect=lambda delay, done: done()):
+            lookup.lookup('example-armor.7z', results.append)
+        return results[0]
+
+    def test_file_version_is_from_exact_archive_not_main_version(self):
+        result = self.archive_lookup(self.file_card('Example Armor Main.7z', '9.0') + self.file_card(version='1.2'))
+        self.assertEqual(result['version'], '1.2')
+        self.assertEqual(result['author'], 'Real Creator')
+        self.assertEqual(result['file_id'], '10')
+
+    def test_other_body_version_or_extension_is_not_a_match(self):
+        for name in ('Example Armor UBE.7z', 'Example Armor v2.7z', 'Example Armor.zip'):
+            self.assertIn('error', self.archive_lookup(self.file_card(name)))
+
+    def test_duplicate_archive_names_or_paginated_search_are_rejected(self):
+        self.assertIn('error', self.archive_lookup(self.file_card() + self.file_card(file_id='11')))
+        search = self.search_card('Example Armor', 12) + '<a href="/mods?page=2">2</a>'
+        self.assertIn('error', self.archive_lookup(self.file_card(), search=search))
+
+    def test_missing_creator_does_not_use_uploader_or_filename_guess(self):
+        result = self.archive_lookup(self.file_card(), details='<div class="mod-meta-row"><a href="/users/uploader">Uploader</a></div>')
+        self.assertEqual(result['author'], '')
+        self.assertEqual(result['version'], '1.2')
+
+    def test_signed_urls_are_only_accepted_from_dwemer_download_hosts(self):
+        from nexus_author_support.download_metadata import download_name, archive_key
+        self.assertEqual(download_name('https://cdn.dwemermods.com/d/token/example-armor.7z?key=private'), 'example-armor.7z')
+        for url in ('https://dwemermods.com.evil.org/d/t/a.7z', 'https://evil.com/d/t/a.7z', 'http://dwemermods.com/d/t/a.7z'):
+            self.assertEqual(download_name(url), '')
+        self.assertEqual(archive_key('[Author] Example_Armor.7z'), archive_key('author-example-armor.7z'))
+
+    def test_year_inside_archive_title_is_not_stripped_as_a_version(self):
+        from nexus_author_support.download_metadata import ArchiveLookup
+        lookup = ArchiveLookup(types.SimpleNamespace(get=lambda url, done: None), plugin.DwemerPage)
+        lookup.lookup('kirax-bdor-2024-female-collection.rar', lambda result: None)
+        self.assertIn('bdor 2024 female collection', lookup.queries)
+
+    def test_legacy_main_and_additional_urls_keep_mod_and_file_ids_separate(self):
+        from nexus_author_support.download_metadata import download_name, download_page
+        main = 'https://dwemermods.com/downloads/mod/3546/beyond-reach-lotd-display.zip'
+        extra = 'https://dwemermods.com/downloads/additional/814/baka-new-keywords-manual.7z'
+        self.assertEqual(download_name(main), 'beyond-reach-lotd-display.zip')
+        self.assertEqual(download_page(main), 'https://dwemermods.com/mods/3546?lang=en')
+        self.assertEqual(download_name(extra), 'baka-new-keywords-manual.7z')
+        self.assertEqual(download_page(extra), '')
+
+    def test_moved_downloads_folder_resolves_existing_archive_sidecar(self):
+        from nexus_author_support.download_metadata import resolve_archive
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'Example.7z'
+            Path(str(path) + '.meta').write_text('[General]\n', encoding='utf-8')
+            self.assertEqual(resolve_archive('Z:/old-downloads/Example.7z', folder), path)
+
+    def test_atomic_installed_update_preserves_existing_author_version_and_other_keys(self):
+        from nexus_author_support.download_metadata import write_installed_metadata
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'meta.ini'
+            path.write_text('[General]\nauthor=My Author\nversion=3.4\ncategory=42\n', encoding='utf-8')
+            result = {'author': 'Site Author', 'version': '1.2', 'url': 'https://dwemermods.com/mods/12'}
+            self.assertTrue(write_installed_metadata(path, result))
+            ini = QSettings(str(path), QSettings.Format.IniFormat)
+            self.assertEqual(ini.value('author'), 'My Author')
+            self.assertEqual(ini.value('version'), '3.4')
+            self.assertEqual(ini.value('category'), '42')
+            self.assertEqual(ini.value('url'), result['url'])
+            self.assertFalse(write_installed_metadata(path, result))
+
+    def test_installed_date_placeholder_is_replaced_by_exact_file_version(self):
+        from nexus_author_support.download_metadata import write_installed_metadata
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'meta.ini'
+            path.write_text('[General]\nauthor=\nversion=d2026.12.16\n', encoding='utf-8')
+            self.assertTrue(write_installed_metadata(path, {'author': 'Creator', 'version': '1.2'}))
+            ini = QSettings(str(path), QSettings.Format.IniFormat)
+            self.assertEqual(ini.value('version'), '1.2')
+            self.assertEqual(ini.value('author'), 'Creator')
+
+    def test_mo2_four_component_date_placeholder_updates_preserving_beate_author(self):
+        from nexus_author_support.download_metadata import write_installed_metadata
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'meta.ini'
+            path.write_text('[General]\nauthor=StrangerT\nversion=d2026.12.16.0\ncategory=42\n', encoding='utf-8')
+            self.assertTrue(write_installed_metadata(path, {'author': 'StrangerT', 'version': '1.0'}))
+            ini = QSettings(str(path), QSettings.Format.IniFormat)
+            self.assertEqual(ini.value('version'), '1.0')
+            self.assertEqual(ini.value('author'), 'StrangerT')
+            self.assertEqual(ini.value('category'), '42')
+
+    def test_missing_or_failed_version_lookup_defaults_to_one_without_guessing_author(self):
+        from nexus_author_support.download_metadata import AutomaticDwemerMetadata
+        for response in ({'error': 'No unique exact match'},
+                         {'version': '', 'author': '', 'url': 'https://dwemermods.com/mods/1'},
+                         {'version': '2.3', 'url': 'https://dwemermods.com/mods/1'}):
+            with self.subTest(response=response), tempfile.TemporaryDirectory() as folder:
+                archive = Path(folder) / 'ube-bdor-beate.rar'
+                meta = Path(str(archive) + '.meta')
+                url = 'https://dwemermods.com/d/token/ube-bdor-beate.rar'
+                meta.write_text(f'[General]\nurl={url}\nversion=\nauthor=StrangerT\n', encoding='utf-8')
+                mod_path = Path(folder) / 'mod'
+                mod_path.mkdir()
+                (mod_path / 'meta.ini').write_text('[General]\nauthor=StrangerT\nversion=d2026.12.16.0\n', encoding='utf-8')
+                mod = types.SimpleNamespace(name=lambda: 'Bete UBE', installationFile=lambda: str(archive), absolutePath=lambda: str(mod_path))
+                organizer = types.SimpleNamespace(
+                    downloadManager=lambda: types.SimpleNamespace(onDownloadComplete=lambda callback: None),
+                    modList=lambda: types.SimpleNamespace(onModInstalled=lambda callback: None, getMod=lambda name: mod),
+                    downloadsPath=lambda: folder, onNextRefresh=lambda done, immediate: done(), refresh=lambda: None)
+                auto = AutomaticDwemerMetadata(types.SimpleNamespace(organizer=organizer), None, None)
+                auto.active = archive
+                auto.active_urls = url
+                auto.client = types.SimpleNamespace(close=lambda: None, deleteLater=lambda: None)
+                auto.waiting_mods[str(archive)] = {'Bete UBE'}
+                auto.finished(dict(response))
+                expected = response.get('version') or '1.0'
+                self.assertEqual(QSettings(str(meta), QSettings.Format.IniFormat).value('version'), expected)
+                ini = QSettings(str(mod_path / 'meta.ini'), QSettings.Format.IniFormat)
+                self.assertEqual(ini.value('version'), expected)
+                self.assertEqual(ini.value('author'), 'StrangerT')
+
+    def test_ube_localized_date_version_is_replaced_but_real_version_is_preserved(self):
+        from nexus_author_support.download_metadata import write_installed_metadata
+        for current, expected in (('12.0.0.0/16/2026', '1.0'), ('12/16/2026', '1.0'), ('2.4.1', '2.4.1')):
+            with self.subTest(current=current), tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / 'meta.ini'
+                path.write_text(f'[General]\nauthor=StrangerT\nversion={current}\n', encoding='utf-8')
+                write_installed_metadata(path, {'version': '1.0'})
+                self.assertEqual(QSettings(str(path), QSettings.Format.IniFormat).value('version'), expected)
+
+    def test_dwemer_link_enables_native_menu_and_clears_false_nexus_updates(self):
+        from nexus_author_support.download_metadata import write_installed_metadata
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'meta.ini'
+            path.write_text('[General]\nmodid=0\nversion=1.0\nnewestVersion=99\nnexusFileStatus=0\n'
+                            'url=https://original.example/mod\nhasCustomURL=false\n', encoding='utf-8')
+            result = {'url': 'https://dwemermods.com/mods/1747?lang=en', '_dwemer': True}
+            self.assertTrue(write_installed_metadata(path, result))
+            ini = QSettings(str(path), QSettings.Format.IniFormat)
+            self.assertEqual(ini.value('url'), 'https://dwemermods.com/mods/1747')
+            self.assertEqual(ini.value('hasCustomURL'), 'true')
+            self.assertEqual(ini.value('dwemerOriginalURL'), 'https://original.example/mod')
+            self.assertEqual(ini.value('nexusFileStatus'), '1')
+            self.assertEqual(ini.value('newestVersion'), '')
+            self.assertEqual(ini.value('dwemerUpdateStatus'), 'not-checked')
+            self.assertFalse(write_installed_metadata(path, result))
+
+    def test_nexus_backed_mod_keeps_real_nexus_update_metadata(self):
+        from nexus_author_support.download_metadata import write_installed_metadata
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'meta.ini'
+            path.write_text('[General]\nmodid=123\nversion=1.0\nnewestVersion=2.0\nnexusFileStatus=4\n', encoding='utf-8')
+            self.assertFalse(write_installed_metadata(path, {'_dwemer': True}))
+            ini = QSettings(str(path), QSettings.Format.IniFormat)
+            self.assertEqual(ini.value('nexusFileStatus'), '4')
+            self.assertEqual(ini.value('newestVersion'), '2.0')
+
+    def test_dobart_long_archive_discovers_short_title_and_keeps_exact_file_check(self):
+        from urllib.parse import parse_qs, urlsplit
+        from nexus_author_support.download_metadata import ArchiveLookup
+        for title in ('', 'BDOR Dobart'):
+            results = []
+            def get(url, done):
+                if '/mods?' in url:
+                    query = parse_qs(urlsplit(url).query)['search'][0].casefold()
+                    done(self.search_card('BDOR Dobart 3BA, BHUNP', 3422) if query == 'bdor dobart' else '', '')
+                elif '/tab/files' in url:
+                    done(self.file_card('DM BDOR Dobart by Team TAL 1.3.7z', '1.0'), '')
+                else:
+                    done(self.dwemer_detail('Tullius Channel, Team TAL'), '')
+            lookup = ArchiveLookup(types.SimpleNamespace(get=get), plugin.DwemerPage)
+            with patch.object(plugin.QTimer, 'singleShot', side_effect=lambda delay, done: done()):
+                lookup.lookup('dm-bdor-dobart-by-team-tal-1-3.7z', results.append, title=title)
+            self.assertEqual(results[0]['author'], 'Tullius Channel, Team TAL')
+            self.assertEqual(results[0]['version'], '1.0')
+
+    def test_griffith_short_name_fallback_still_requires_the_downloaded_archive(self):
+        from urllib.parse import parse_qs, urlsplit
+        from nexus_author_support.download_metadata import ArchiveLookup
+        for card_name, found in (('Griffith Armour SSE fixed and updated.7z', True),
+                                 ('Griffith Armour SSE fixed and updated.zip', False)):
+            results = []
+            def get(url, done):
+                if '/mods?' in url:
+                    query = parse_qs(urlsplit(url).query)['search'][0].casefold()
+                    done(self.search_card('DM BDOR Griffith Armor by Team Tal converted to SE', 4238) if query == 'griffith' else '', '')
+                elif '/tab/files' in url:
+                    done(self.file_card(card_name, '1'), '')
+                else:
+                    done(self.dwemer_detail('Team Tal'), '')
+            lookup = ArchiveLookup(types.SimpleNamespace(get=get), plugin.DwemerPage)
+            with patch.object(plugin.QTimer, 'singleShot', side_effect=lambda delay, done: done()):
+                lookup.lookup('griffith-armour-sse-fixed-and-updated.7z', results.append, title='BDOR - griffith')
+            if found:
+                self.assertEqual(results[0]['author'], 'Team Tal')
+            else:
+                self.assertIn('error', results[0])
+
+    def test_dahlia_word_discovery_ignores_broad_words_but_verifies_exact_file(self):
+        from urllib.parse import parse_qs, urlsplit
+        from nexus_author_support.download_metadata import ArchiveLookup
+        results = []
+        def get(url, done):
+            if '/mods?' in url:
+                query = parse_qs(urlsplit(url).query)['search'][0].casefold()
+                if query == 'dahlia':
+                    done(self.search_card('DahliaOfTheNight', 99), '')
+                elif query in ('night', 'sorceress'):
+                    done(self.search_card('Unrelated Night Outfit', 2) + '<a href="/mods?page=2">2</a>', '')
+                else:
+                    done('', '')
+            elif '/mods/99/tab/files' in url:
+                done(self.file_card('BDO Sorceress DahliaOfTheNight SE.7z'), '')
+            else:
+                done(self.dwemer_detail('Verified Creator'), '')
+        lookup = ArchiveLookup(types.SimpleNamespace(get=get), plugin.DwemerPage)
+        with patch.object(plugin.QTimer, 'singleShot', side_effect=lambda delay, done: done()):
+            lookup.lookup('bdo-sorceress-dahliaofthenight-se.7z', results.append, title='BDO Sorceress Dahlia of the Night')
+        self.assertEqual(results[0]['author'], 'Verified Creator')
+
+    def test_install_name_retries_failed_inflight_download_lookup(self):
+        from nexus_author_support.download_metadata import AutomaticDwemerMetadata
+        with tempfile.TemporaryDirectory() as folder:
+            archive = Path(folder) / 'dobart.7z'
+            url = 'https://dwemermods.com/d/token/dobart.7z'
+            Path(str(archive) + '.meta').write_text(f'[General]\nurl={url}\n', encoding='utf-8')
+            organizer = types.SimpleNamespace(
+                downloadManager=lambda: types.SimpleNamespace(onDownloadComplete=lambda callback: None),
+                modList=lambda: types.SimpleNamespace(onModInstalled=lambda callback: None))
+            client = types.SimpleNamespace(close=lambda: None, deleteLater=lambda: None)
+            auto = AutomaticDwemerMetadata(types.SimpleNamespace(organizer=organizer), lambda: client, plugin.DwemerPage)
+            auto.active, auto.active_filename, auto.active_urls = archive, archive.name, url
+            auto.client = client
+            auto.pending.add(str(archive))
+            auto.waiting_mods[str(archive)] = {'BDOR Dobart'}
+            with patch.object(plugin.QTimer, 'singleShot'):
+                auto.finished({'error': 'Filename title search failed'})
+            self.assertIn(str(archive), auto.pending)
+            with patch('nexus_author_support.download_metadata.ArchiveLookup') as lookup:
+                auto.next()
+                self.assertEqual(lookup.return_value.lookup.call_args.kwargs['title'], 'BDOR Dobart')
+
+    def test_completion_and_install_while_lookup_pending_share_result(self):
+        from nexus_author_support.download_metadata import AutomaticDwemerMetadata
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / 'Example Armor.7z'
+            meta = Path(str(archive) + '.meta')
+            meta.write_text('[General]\nurl=https://cdn.dwemermods.com/d/token/example-armor.7z\nauthor=\nversion=\n', encoding='utf-8')
+            mod_dir = Path(directory) / 'Renamed Mod'
+            mod_dir.mkdir()
+            (mod_dir / 'meta.ini').write_text('[General]\nauthor=\nversion=d2026.12.16\ncategory=42\n', encoding='utf-8')
+            callbacks, installed, refreshed = [], [], []
+            dm = types.SimpleNamespace(onDownloadComplete=callbacks.append, downloadPath=lambda _id: str(archive))
+            mod = types.SimpleNamespace(name=lambda: 'Renamed Mod', installationFile=lambda: str(archive), absolutePath=lambda: str(mod_dir))
+            mod_list = types.SimpleNamespace(onModInstalled=installed.append, getMod=lambda name: mod)
+            organizer = types.SimpleNamespace(downloadManager=lambda: dm, modList=lambda: mod_list,
+                downloadsPath=lambda: directory, refresh=lambda: refreshed.append(True),
+                onNextRefresh=lambda done, immediate: done())
+            client = types.SimpleNamespace(close=lambda: None, deleteLater=lambda: None)
+            with patch('nexus_author_support.download_metadata.ArchiveLookup') as lookup_type:
+                auto = AutomaticDwemerMetadata(types.SimpleNamespace(organizer=organizer), lambda: client, plugin.DwemerPage)
+                callbacks[0](1)
+                installed[0](mod)
+                self.assertEqual(lookup_type.return_value.lookup.call_count, 1)
+                auto.finished({'author': 'Creator', 'version': '1.2', 'modName': 'Example Armor', 'url': 'https://dwemermods.com/mods/12'})
+            ini = QSettings(str(meta), QSettings.Format.IniFormat)
+            self.assertEqual(ini.value('author'), 'Creator')
+            self.assertEqual(ini.value('version'), '1.2')
+            self.assertEqual(plugin.metadata(mod_dir / 'meta.ini')['author'], 'Creator')
+            self.assertEqual(QSettings(str(mod_dir / 'meta.ini'), QSettings.Format.IniFormat).value('version'), '1.2')
+            self.assertEqual(refreshed, [True])
 
 
 if __name__ == '__main__':

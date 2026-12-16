@@ -2,6 +2,7 @@
 from pathlib import Path
 from datetime import datetime
 import json
+import logging
 import os
 import shutil
 import tempfile
@@ -10,6 +11,8 @@ import re
 import unicodedata
 from html.parser import HTMLParser
 from urllib.parse import urlencode, urlsplit, urljoin
+from nexus_author_support.download_metadata import (ArchiveLookup, AutomaticDwemerMetadata,
+    write_installed_metadata, resolve_archive, is_dwemer_archive, sync_archive_author)
 
 import mobase
 from PyQt6.QtCore import QObject, QEvent, QProcess, QSettings, QTimer, QUrl, pyqtSignal
@@ -40,6 +43,8 @@ class DwemerBrowser(QObject):
         self.pending = {}
         self.request_timers = {}
         self.queue = []
+        self.fetch_queue = []
+        self.active_fetch = None
         self.process = QProcess(self)
         self.process.setProgram(launcher)
         self.process.setArguments(["-3.12", "-s", str(script), "--mo2-dir", str(root), "--profile-dir", str(profile_dir)])
@@ -86,10 +91,14 @@ class DwemerBrowser(QObject):
         elif event == "error":
             self.fail(message.get("error", "Dwemer browser failed"))
         else:
-            callback = self.pending.pop(message.get("id"), None)
-            self.stop_request_timer(message.get("id"))
+            request_id = message.get("id")
+            callback = self.pending.pop(request_id, None)
+            self.stop_request_timer(request_id)
+            if self.active_fetch == request_id:
+                self.active_fetch = None
             if callback:
                 callback(message.get("html", ""), message.get("error", ""))
+            self.dispatch_fetch()
 
     def get(self, url, callback):
         if self.error:
@@ -101,9 +110,17 @@ class DwemerBrowser(QObject):
         timer.setSingleShot(True)
         timer.timeout.connect(lambda: self.request_timeout(request_id))
         self.request_timers[request_id] = timer
-        timer.start(45000)
-        self.send({"action": "fetch", "id": request_id, "url": url})
+        self.fetch_queue.append({"action": "fetch", "id": request_id, "url": url})
+        self.dispatch_fetch()
         return request_id
+
+    def dispatch_fetch(self):
+        if self.active_fetch is not None or not self.fetch_queue or self.error or self.closing:
+            return
+        command = self.fetch_queue.pop(0)
+        self.active_fetch = command["id"]
+        self.request_timers[command["id"]].start(60000)
+        self.send(command)
 
     def sign_in(self):
         self.login_open = True
@@ -113,7 +130,11 @@ class DwemerBrowser(QObject):
         self.pending.pop(request_id, None)
         self.stop_request_timer(request_id)
         self.queue = [item for item in self.queue if item.get("id") != request_id]
-        self.send({"action": "cancel", "id": request_id})
+        self.fetch_queue = [item for item in self.fetch_queue if item.get("id") != request_id]
+        if self.active_fetch == request_id:
+            self.send({"action": "cancel", "id": request_id})
+            self.active_fetch = None
+            self.dispatch_fetch()
 
     def stop_request_timer(self, request_id):
         timer = self.request_timers.pop(request_id, None)
@@ -136,6 +157,8 @@ class DwemerBrowser(QObject):
         self.ready = False
         self.login_open = False
         self.queue.clear()
+        self.fetch_queue.clear()
+        self.active_fetch = None
         callbacks, self.pending = self.pending, {}
         for request_id in list(self.request_timers):
             self.stop_request_timer(request_id)
@@ -148,6 +171,8 @@ class DwemerBrowser(QObject):
         self.closing = True
         self.timer.stop()
         self.pending.clear()
+        self.fetch_queue.clear()
+        self.active_fetch = None
         for request_id in list(self.request_timers):
             self.stop_request_timer(request_id)
         if self.process.state() != QProcess.ProcessState.NotRunning:
@@ -201,10 +226,21 @@ class DwemerPage(HTMLParser):
         self.anchor = None
         self.div_depth = 0
         self.meta_depth = None
+        self.creator_span_depth = 0
+        self.capture_tag = "a"
         self.feed(html)
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
+        classes = attrs.get("class", "").split()
+        if tag == "span":
+            if self.creator_span_depth:
+                self.creator_span_depth += 1
+            elif self.meta_depth is not None and "mod-meta-creator" in classes:
+                self.creator_span_depth = 1
+            if self.creator_span_depth and "mod-category-link" in classes:
+                self.anchor = ("creator", [])
+                self.capture_tag = "span"
         if tag == "div":
             self.div_depth += 1
             if "mod-meta-row" in attrs.get("class", "").split():
@@ -214,10 +250,11 @@ class DwemerPage(HTMLParser):
         if tag == "a":
             href = attrs.get("href", "")
             url = dwemer_url(urljoin(DWEMER, href))
-            creator = (self.meta_depth is not None and href.startswith("/known-authors/")
-                       and "mod-category-link" in attrs.get("class", "").split())
+            creator = (self.meta_depth is not None and "mod-category-link" in classes
+                       and (self.creator_span_depth or href.startswith("/known-authors/")))
             if (self.title_depth and url) or creator:
                 self.anchor = (url if not creator else "creator", [])
+                self.capture_tag = "a"
             if re.search(r"[?&]page=\d+", href):
                 self.more = True
 
@@ -232,15 +269,17 @@ class DwemerPage(HTMLParser):
             self.div_depth = max(0, self.div_depth - 1)
         if tag == "h3":
             self.title_depth = 0
-        if tag == "a" and self.anchor:
+        if tag == self.capture_tag and self.anchor:
             key, chunks = self.anchor
             text = " ".join("".join(chunks).split())
-            if text:
+            if text and text not in ("—", "–", "-"):
                 if key == "creator":
                     self.creators.append(text)
                 else:
                     self.candidates[key] = {"title": text, "url": key}
             self.anchor = None
+        if tag == "span" and self.creator_span_depth:
+            self.creator_span_depth -= 1
 
     @property
     def author(self):
@@ -323,6 +362,16 @@ class DwemerClient(QObject):
             self.reply.abort()
 
     def lookup(self, row, callback):
+        page_url = next((dwemer_url(row.get(key)) for key in ("url", "website", "customURL")
+                         if dwemer_url(row.get(key))), "")
+        if not page_url and str(row.get("game", "")).casefold() not in ("", "skyrimse", "skyrimvr", "skyrimspecialedition"):
+            callback({"error": "Dwemer name search supports Skyrim SE/VR"})
+            return
+        archive = re.split(r"[/\\]", str(row.get("installationFile", "")))[-1]
+        if archive:
+            self.archive_lookup = ArchiveLookup(self, DwemerPage)
+            self.archive_lookup.lookup(archive, callback, page_url=page_url, title=row.get("mod", ""))
+            return
         for key in ("url", "website", "customURL"):
             url = dwemer_url(row.get(key))
             if url:
@@ -337,12 +386,8 @@ class DwemerClient(QObject):
 
         def next_search():
             if not queries:
-                exact = [c for c in candidates.values()
-                         if normalized_name(c["title"]) in {normalized_name(n) for n in names}]
-                if len(exact) == 1 and not paginated:
-                    self.detail(exact[0]["url"], callback)
-                else:
-                    callback({"candidates": list(candidates.values())[:20]})
+                # A title is discovery evidence, not proof of archive identity.
+                callback({"candidates": list(candidates.values())[:20]})
                 return
             query = queries.pop(0)
             self.get(f"{DWEMER}/mods?" + urlencode({"search": query, "search_in": "title", "lang": "en"}), searched)
@@ -425,6 +470,7 @@ def confirm_overwrite(parent, rows):
 
 def metadata(path):
     settings = QSettings(str(path), QSettings.Format.IniFormat)
+    settings.sync()
     return {key: settings.value(key, "") for key in
             ("author", "modid", "gameName", "url", "website", "customURL", "installationFile")}
 
@@ -496,7 +542,7 @@ class MenuFilter(QObject):
         return False
 
 
-class NexusAuthorMetadata(mobase.IPlugin):
+class NexusAuthorMetadata(mobase.IPluginInstallerSimple):
     def __init__(self):
         super().__init__()
         self.organizer = None
@@ -505,6 +551,51 @@ class NexusAuthorMetadata(mobase.IPlugin):
         self.bridge = None
         self.dwemer = None
         self.browser = None
+        self.preserved_install_author = None
+
+    # Observe installation lifecycle without claiming or modifying any archive.
+    def priority(self):
+        return 0
+
+    def isManualInstaller(self):
+        return False
+
+    def isArchiveSupported(self, tree):
+        return False
+
+    def install(self, *args):
+        return mobase.InstallResult.NOT_ATTEMPTED
+
+    def onInstallationStart(self, archive, reinstallation, current_mod):
+        self.preserved_install_author = None
+        if current_mod is None:
+            return
+        path = Path(current_mod.absolutePath()) / "meta.ini"
+        author = str(QSettings(str(path), QSettings.Format.IniFormat).value("author", ""))
+        if author.strip() and is_dwemer_archive(Path(archive), path):
+            self.preserved_install_author = (Path(archive), author)
+            try:
+                sync_archive_author(Path(archive), author, path)
+            except Exception as error:
+                logging.getLogger(self.name()).warning(f"Could not seed reinstall author for {Path(archive).name}: {error}")
+
+    def onInstallationEnd(self, result, new_mod):
+        saved = self.preserved_install_author
+        self.preserved_install_author = None
+        if not saved or new_mod is None or result != mobase.InstallResult.SUCCESS:
+            return
+        archive, author = saved
+        name = str(new_mod.name())
+        def restore():
+            try:
+                mod = self.organizer.modList().getMod(name)
+                if mod is None or resolve_archive(mod.installationFile(), self.organizer.downloadsPath()) != archive:
+                    return
+                if write_author(Path(mod.absolutePath()) / "meta.ini", author):
+                    self.organizer.refresh()
+            except Exception as error:
+                logging.getLogger(self.name()).warning(f"Could not restore reinstall author for {name}: {error}")
+        QTimer.singleShot(0, lambda: self.organizer.onNextRefresh(restore, True))
 
     def name(self):
         return "Nexus Author Metadata"
@@ -516,7 +607,7 @@ class NexusAuthorMetadata(mobase.IPlugin):
         return "Update selected mod authors from Nexus or Dwemer Mods, confirming existing authors first."
 
     def version(self):
-        return mobase.VersionInfo(1, 6, 1)
+        return mobase.VersionInfo(1, 9, 0)
 
     def settings(self):
         return []
@@ -525,7 +616,9 @@ class NexusAuthorMetadata(mobase.IPlugin):
         self.organizer = organizer
         self.filter = MenuFilter(self)
         organizer.onUserInterfaceInitialized(self.attach)
+        self.automatic_dwemer = AutomaticDwemerMetadata(self, DwemerClient, DwemerPage)
         return True
+
 
     def attach(self, window):
         self.window = window
@@ -548,6 +641,17 @@ class NexusAuthorMetadata(mobase.IPlugin):
             self.browser = DwemerBrowser(QApplication.applicationDirPath(), self.browser_profile_path())
             self.browser.problem.connect(lambda error: QMessageBox.warning(self.window, "Dwemer sign-in", error))
         return self.browser
+
+    def automatic_dwemer_client(self):
+        # Reuse only this plugin's existing saved session. Never open a login
+        # window or read another browser's cookies to perform an automatic lookup.
+        browser = self.browser
+        if browser is None and self.browser_profile_path().is_dir():
+            try:
+                browser = self.get_browser()
+            except RuntimeError as error:
+                logging.getLogger(self.name()).warning(f"Saved Dwemer session unavailable: {error}")
+        return DwemerClient(browser=browser)
 
     def sign_in_dwemer(self):
         if self.busy:
@@ -802,6 +906,15 @@ class NexusAuthorMetadata(mobase.IPlugin):
                     if mod is None or str(Path(mod.absolutePath()) / "meta.ini") != row["path"] or mod.nexusId() != row["modid"] or mod.gameName() != row["game"]:
                         raise ValueError("Mod changed since lookup; skipped")
                     updated = write_author(Path(row["path"]), row["author"], row.get("original_author", ""))
+                    archive = resolve_archive(row.get("installationFile", ""), self.organizer.downloadsPath()) if row.get("installationFile") else None
+                    if archive is not None:
+                        try:
+                            sync_archive_author(archive, row["author"], Path(row["path"]), overwrite=True)
+                        except Exception as error:
+                            logging.getLogger(self.name()).warning(f"Installed author saved; could not sync {archive.name}: {error}")
+                    if row.get("source") == "dwemer" and dwemer_url(row.get("source_url")):
+                        updated = write_installed_metadata(Path(row["path"]),
+                            {"url": row["source_url"], "_dwemer": True}) or updated
                     row["status"] = "Updated" if updated else "Skipped: author unchanged"
                 except Exception as error:
                     row["status"] = f"Failed: {error}"
